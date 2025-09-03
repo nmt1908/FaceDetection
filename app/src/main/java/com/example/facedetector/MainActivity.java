@@ -723,7 +723,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
-
+import com.example.facedetector.ModbusHelper;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -779,7 +779,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     ProgressBar loadingSpinner;
     private LinearLayout loadingContainer, userInfoPanel;
 
-    private String currentCameraId = "0";
+    private String currentCameraId = "1";
     private boolean canSwitchFrontToBack = true;
     private boolean canSwitchBackToFront = true;
     private int lowLightCount = 0;
@@ -821,6 +821,10 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     // 7-tap để mở PIN
     private int pinTapCount = 0;
     private long lastTapMs = 0;
+    private static final String RELAY_HOST = "192.168.1.200";
+    private static final int    RELAY_PORT = 4196;
+    private static final int    RELAY_UNIT = 1;
+    private static final int    RELAY_COIL = 0;
 
     // ===== Lifecycle =====
     @Override
@@ -867,7 +871,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         applyImmersiveMode();
 
         String cameraId = getIntent().getStringExtra("camera_id");
-        if (cameraId == null) cameraId = "0";
+        if (cameraId == null) cameraId = "1";
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED) {
@@ -1085,7 +1089,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     // ===== Luminance / Camera switching =====
     @Override
     public void onAverageLuminance(double luminance) {
-        if (currentCameraId.equals("0")) { // FRONT
+        if (currentCameraId.equals("1")) { // FRONT
             if (luminance < LOW_LIGHT_THRESHOLD && canSwitchFrontToBack) {
                 lowLightCount++;
                 if (lowLightCount >= LOW_LIGHT_FRAME_LIMIT) {
@@ -1093,7 +1097,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                     canSwitchFrontToBack = false;
                     canSwitchBackToFront = true;
                     Log.d("Switch Camera", "0→1 (dark)");
-                    switchCameraIfNeeded("1");
+                    switchCameraIfNeeded("0");
                 }
             } else {
                 lowLightCount = 0;
@@ -1283,28 +1287,53 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         }
     }
 
-    private void turnRelayOnThenOff() {
+//    private void turnRelayOnThenOff() {
+//        if (analyzerExecutor == null) return;
+//        analyzerExecutor.execute(() -> {
+//            try {
+//                Runtime.getRuntime().exec(new String[]{"sh", "-c",
+//                        "H=$(cat /sys/class/leds/relay_ctl/max_brightness); echo $H > /sys/class/leds/relay_ctl/brightness"});
+//            } catch (Exception e) {
+//                e.printStackTrace();
+//            }
+//        });
+//        mainHandler.postDelayed(() -> {
+//            if (analyzerExecutor == null) return;
+//            analyzerExecutor.execute(() -> {
+//                try {
+//                    Runtime.getRuntime().exec(new String[]{"sh", "-c",
+//                            "echo 0 > /sys/class/leds/relay_ctl/brightness"});
+//                } catch (Exception e) {
+//                    e.printStackTrace();
+//                }
+//            });
+//        }, 3000);
+//    }
+private void turnRelayOnThenOff() {
+    if (analyzerExecutor == null) return;
+
+    analyzerExecutor.execute(() -> {
+        // 0) Kiểm tra route/kết nối
+        boolean can = ModbusHelper.canConnect(RELAY_HOST, RELAY_PORT, 1200);
+        Log.d("RELAY", "canConnect=" + can);
+        if (!can) return;
+
+        // 1) BẬT (fire-and-forget)
+        boolean onOk = ModbusHelper.writeSingleCoilFireAndForget(RELAY_HOST, RELAY_PORT, RELAY_UNIT, RELAY_COIL, true, 1200);
+        Log.d("RELAY", "ON(FF)=" + onOk);
+    });
+
+    // 2) TẮT sau 3s
+    mainHandler.postDelayed(() -> {
         if (analyzerExecutor == null) return;
         analyzerExecutor.execute(() -> {
-            try {
-                Runtime.getRuntime().exec(new String[]{"sh", "-c",
-                        "H=$(cat /sys/class/leds/relay_ctl/max_brightness); echo $H > /sys/class/leds/relay_ctl/brightness"});
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
+            boolean offOk = ModbusHelper.writeSingleCoilFireAndForget(RELAY_HOST, RELAY_PORT, RELAY_UNIT, RELAY_COIL, false, 1200);
+            Log.d("RELAY", "OFF(FF)=" + offOk);
         });
-        mainHandler.postDelayed(() -> {
-            if (analyzerExecutor == null) return;
-            analyzerExecutor.execute(() -> {
-                try {
-                    Runtime.getRuntime().exec(new String[]{"sh", "-c",
-                            "echo 0 > /sys/class/leds/relay_ctl/brightness"});
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            });
-        }, 3000);
-    }
+    }, 3000);
+}
+
+
 
     private void handleRecognitionFail() {
         runOnUiThread(() -> {
@@ -1531,7 +1560,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == 101 && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startCamera("0");
+            startCamera("1");
         }
     }
 
@@ -1557,4 +1586,5 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             return 0;
         }
     }
+
 }
