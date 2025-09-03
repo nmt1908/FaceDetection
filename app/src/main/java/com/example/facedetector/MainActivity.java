@@ -683,7 +683,18 @@
 //    }
 //}
 package com.example.facedetector;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.nio.ByteBuffer;
+import java.text.SimpleDateFormat;
+import java.util.Collections;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import android.Manifest;
 import android.content.Context;
@@ -707,6 +718,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -734,17 +746,6 @@ import com.google.common.util.concurrent.ListenableFuture;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.text.SimpleDateFormat;
-import java.util.Collections;
-import java.util.Date;
-import java.util.Locale;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
@@ -757,6 +758,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     private FaceGraphicOverlay graphicOverlay;
     private ImageCapture imageCapture;
     private ProcessCameraProvider cameraProvider;
+
     private long faceStraightStartTime = 0;
     private boolean isTakingPhoto = false;
 
@@ -765,17 +767,18 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     private static final int LOW_LIGHT_THRESHOLD = 50;
     private static final int LOW_LIGHT_FRAME_LIMIT = 30;
     private static final int HIGH_LIGHT_THRESHOLD = 90;
-    private static final long SUCCESS_COOLDOWN_MS = 4000; // sau khi nhận diện OK
-    private static final long FAILURE_COOLDOWN_MS = 2500; // sau khi fail
-    private long nextAllowedTs = 0L;
 
-    // Yêu cầu “mặt rời khung” trước khi cho phép nhận diện lại
+    private static final long SUCCESS_COOLDOWN_MS = 4000;
+    private static final long FAILURE_COOLDOWN_MS = 2500;
+    private long nextAllowedTs = 0L;
     private boolean requireFaceExit = false;
     private static final String TAG_FR = "FR_FLOW";
-    private long attemptSeq = 0; // tăng dần mỗi lần chuẩn bị bắn API
+    private long attemptSeq = 0;
+
     TextView alertTextView, labelName, nameTextView, labelCardId, cardIDTextView, labelSimilarity, similarityTextView, appTitle;
     ProgressBar loadingSpinner;
     private LinearLayout loadingContainer, userInfoPanel;
+
     private String currentCameraId = "0";
     private boolean canSwitchFrontToBack = true;
     private boolean canSwitchBackToFront = true;
@@ -786,9 +789,9 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     private final Handler idleHandler = new Handler(Looper.getMainLooper());
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    // Executor riêng cho ImageAnalysis & các tác vụ nặng
     private ExecutorService analyzerExecutor;
     private SoundPoolHelper sp;
+    private ImageView appLogo;
 
     private static final String LED_RED = "/sys/class/leds/led4/brightness";
     private static final String LED_GREEN = "/sys/class/leds/led5/brightness";
@@ -797,8 +800,9 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             "/sys/class/leds/camera_white/trigger",
             "/sys/class/leds/led4/trigger",
             "/sys/class/leds/led5/trigger",
-            "/sys/class/leds/led7/trigger"  // nếu tồn tại
+            "/sys/class/leds/led7/trigger"
     };
+
     private View idleOverlay;
     private TextView idleClock;
     private boolean isIdle = false;
@@ -811,20 +815,21 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         }
     };
 
-    // Cooldown chống rebind liên tục
     private static final long SWITCH_COOLDOWN_MS = 3000;
     private long lastSwitchTs = 0;
-    private boolean kioskLocked = true;   // đang khoá app
-    private int titleTapCount = 0;
-    private Handler titleTapResetHandler = new Handler(Looper.getMainLooper());
-    private Runnable titleTapReset = () -> titleTapCount = 0;
 
+    // 7-tap để mở PIN
+    private int pinTapCount = 0;
+    private long lastTapMs = 0;
+
+    // ===== Lifecycle =====
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
         analyzerExecutor = Executors.newSingleThreadExecutor();
+        sp = new SoundPoolHelper(getApplicationContext());
 
         if (!isInternetAvailable()) {
             Toast.makeText(this, "No Internet Connection", Toast.LENGTH_LONG).show();
@@ -845,19 +850,21 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         similarityTextView = findViewById(R.id.userSimilarity);
         loadingSpinner = findViewById(R.id.loadingSpinner);
         appTitle = findViewById(R.id.appTitle);
+        appLogo = findViewById(R.id.appLogo);
+
         idleOverlay = findViewById(R.id.idleOverlay);
+        idleClock = findViewById(R.id.idleClock);
+
         idleOverlay.bringToFront();
-        applyImmersiveMode();
-        sp = new SoundPoolHelper(getApplicationContext());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             idleOverlay.setElevation(100f);
         }
         idleOverlay.setClickable(true);
         idleOverlay.setFocusable(true);
         idleOverlay.setOnTouchListener((v, e) -> isIdle);
-        idleClock = findViewById(R.id.idleClock);
 
         graphicOverlay.setCameraFacing(true); // camera trước
+        applyImmersiveMode();
 
         String cameraId = getIntent().getStringExtra("camera_id");
         if (cameraId == null) cameraId = "0";
@@ -868,44 +875,35 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         } else {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, 101);
         }
-        View titleBar = findViewById(R.id.titleBar);
-        titleBar.setOnClickListener(v -> {
-            titleTapCount++;
-            titleTapResetHandler.removeCallbacks(titleTapReset);
-            titleTapResetHandler.postDelayed(titleTapReset, 1500); // 1.5s reset đếm
 
-            if (titleTapCount >= 4) {
-                titleTapCount = 0;
+        // 7-tap vào logo để nhập PIN
+        appLogo.setOnClickListener(v -> {
+            long now = System.currentTimeMillis();
+            if (now - lastTapMs > 1500) { // reset nếu quá 1.5s
+                pinTapCount = 0;
+            }
+            lastTapMs = now;
+            pinTapCount++;
+            if (pinTapCount >= 7) {
+                pinTapCount = 0;
                 showExitPinDialog();
             }
         });
-
-        // 3) Bật khoá (Lock Task / Screen pinning). Nếu app chưa là Device Owner,
-        //    startLockTask() sẽ chuyển sang screen pinning (người dùng sẽ thấy prompt lần đầu).
-        enterKiosk();
     }
-    private void enterKiosk() {
-        kioskLocked = true;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
         applyImmersiveMode();
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                startLockTask(); // Nếu đã whitelisted bởi DPM -> true kiosk; nếu không -> screen pinning
-            }
-        } catch (Exception ignored) {}
     }
 
-    private void exitKiosk() {
-        kioskLocked = false;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                stopLockTask();
-            }
-        } catch (Exception ignored) {}
-        // Tuỳ bạn: finish() hay về màn hình khác
-        finish();
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        stopAllWork(); // đảm bảo dọn dẹp khi Activity bị huỷ
     }
 
-    // Immersive full screen: ẩn status bar + nav bar (3 nút)
+    // ===== Immersive (không liên quan pinning) =====
     private void applyImmersiveMode() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             final WindowInsetsController controller = getWindow().getInsetsController();
@@ -927,26 +925,14 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         }
     }
 
-    // Khi Activity lấy lại focus, re-apply immersive (tránh hệ thống tự hiện lại)
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) applyImmersiveMode();
     }
 
-    // Khoá Back khi đang kiosk
-    @Override
-    public void onBackPressed() {
-        if (kioskLocked) {
-            // bỏ trống để vô hiệu hoá Back
-            return;
-        }
-        super.onBackPressed();
-    }
-
+    // ===== PIN -> Thoát app & dừng mọi tác vụ =====
     private void showExitPinDialog() {
-        if (!kioskLocked) return;
-
         runOnUiThread(() -> {
             EditText pinInput = new EditText(this);
             pinInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
@@ -954,36 +940,70 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             pinInput.setFilters(new InputFilter[]{ new InputFilter.LengthFilter(8) });
 
             new AlertDialog.Builder(this)
-                    .setTitle("Unlock App")
+                    .setTitle("Exit App")
                     .setMessage("Enter PIN to exit")
                     .setView(pinInput)
                     .setCancelable(false)
                     .setPositiveButton("OK", (d, w) -> {
                         String pin = pinInput.getText() != null ? pinInput.getText().toString().trim() : "";
-                        if ("0000".equals(pin)) {
-                            exitKiosk();
+                        if ("1908".equals(pin)) {
+                            exitToHome();  // ✅ Thoát ra desktop & dừng tác vụ
                         } else {
                             Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show();
-                            // Vẫn giữ kiosk, re-apply immersive
                             applyImmersiveMode();
                         }
                     })
-                    .setNegativeButton("Cancel", (d, w) -> {
-                        // vẫn khoá
-                        applyImmersiveMode();
-                    })
+                    .setNegativeButton("Cancel", (d, w) -> applyImmersiveMode())
                     .show();
         });
     }
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (kioskLocked) {
-            // chắc chắn đang ở chế độ khoá và ẩn thanh
-            applyImmersiveMode();
-            try { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) startLockTask(); } catch (Exception ignored) {}
+
+    private void exitToHome() {
+        // 1) Dừng tất cả tác vụ đang chạy
+        stopAllWork();
+
+        // 2) Đưa về màn hình chính (launcher)
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_HOME);
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+
+        // 3) Đóng toàn bộ task của app
+        finishAffinity();
+        // Tuỳ chọn: moveTaskToBack(true);
+        // moveTaskToBack(true);
+    }
+
+    private void stopAllWork() {
+        // Tắt camera
+        stopCamera();
+
+        // Huỷ tất cả callback Handler
+        try { idleHandler.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+        try { mainHandler.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+        try { clockHandler.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+
+        // Tắt âm thanh
+        if (sp != null) {
+            try { sp.release(); } catch (Exception ignored) {}
+            sp = null;
+        }
+
+        // Huỷ toàn bộ request OkHttp đang chạy (nếu có)
+        try {
+            httpClient.dispatcher().cancelAll();
+            httpClient.connectionPool().evictAll();
+        } catch (Exception ignored) {}
+
+        // Tắt executor
+        if (analyzerExecutor != null) {
+            analyzerExecutor.shutdownNow();
+            try { analyzerExecutor.awaitTermination(500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            analyzerExecutor = null;
         }
     }
+
+    // ===== Idle overlay =====
     private final Runnable goIdleRunnable = this::enterIdle;
 
     private void enterIdle() {
@@ -1004,54 +1024,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             } catch (Exception ignore) {}
         });
     }
-    private void ledExec(String sh) {
-        analyzerExecutor.execute(() -> {
-            try {
-                Runtime.getRuntime().exec(new String[]{"sh","-c", sh});
-            } catch (Exception ignored) {}
-        });
-    }
 
-    private void ledDisableTriggers() {
-        // cần root trên nhiều máy: "su 0 sh -c ..."
-        analyzerExecutor.execute(() -> {
-            for (String t : LED_TRIGGERS) {
-                try {
-                    Runtime.getRuntime().exec(new String[]{"sh","-c",
-                            "[ -f "+t+" ] && echo none > "+t});
-                } catch (Exception ignored) {}
-            }
-        });
-    }
-
-    private void ledOffAll() {
-        ledExec("echo 0 > "+LED_WHITE+"; echo 0 > "+LED_RED+"; echo 0 > "+LED_GREEN);
-    }
-
-    // Bật xanh 2s rồi tắt
-    private void flashGreen2s() {
-        ledDisableTriggers();
-        analyzerExecutor.execute(() -> {
-            try {
-                // tùy máy: một số cần mở trắng để nhìn rõ ánh xanh
-                Runtime.getRuntime().exec(new String[]{"sh","-c",
-                        "echo 100 > "+LED_WHITE+"; echo 0 > "+LED_RED+"; echo 1 > "+LED_GREEN});
-            } catch (Exception ignored) {}
-        });
-        mainHandler.postDelayed(this::ledOffAll, 2000);
-    }
-
-    // Bật đỏ 2s rồi tắt
-    private void flashRed2s() {
-        ledDisableTriggers();
-        analyzerExecutor.execute(() -> {
-            try {
-                Runtime.getRuntime().exec(new String[]{"sh","-c",
-                        "echo 100 > "+LED_WHITE+"; echo 1 > "+LED_RED+"; echo 0 > "+LED_GREEN});
-            } catch (Exception ignored) {}
-        });
-        mainHandler.postDelayed(this::ledOffAll, 2000);
-    }
     private void exitIdle() {
         if (!isIdle) return;
         isIdle = false;
@@ -1071,9 +1044,47 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         });
     }
 
+    // ===== LED helpers (tuỳ máy cần root) =====
+    private void ledExec(String sh) {
+        if (analyzerExecutor == null) return;
+        analyzerExecutor.execute(() -> {
+            try {
+                Runtime.getRuntime().exec(new String[]{"sh","-c", sh});
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void ledDisableTriggers() {
+        if (analyzerExecutor == null) return;
+        analyzerExecutor.execute(() -> {
+            for (String t : LED_TRIGGERS) {
+                try {
+                    Runtime.getRuntime().exec(new String[]{"sh","-c",
+                            "[ -f "+t+" ] && echo none > "+t});
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void ledOffAll() {
+        ledExec("echo 0 > "+LED_WHITE+"; echo 0 > "+LED_RED+"; echo 0 > "+LED_GREEN);
+    }
+
+    private void flashGreen2s() {
+        ledDisableTriggers();
+        ledExec("echo 100 > "+LED_WHITE+"; echo 0 > "+LED_RED+"; echo 1 > "+LED_GREEN);
+        mainHandler.postDelayed(this::ledOffAll, 2000);
+    }
+
+    private void flashRed2s() {
+        ledDisableTriggers();
+        ledExec("echo 100 > "+LED_WHITE+"; echo 1 > "+LED_RED+"; echo 0 > "+LED_GREEN);
+        mainHandler.postDelayed(this::ledOffAll, 2000);
+    }
+
+    // ===== Luminance / Camera switching =====
     @Override
     public void onAverageLuminance(double luminance) {
-        // Hysteresis + chỉ switch khi THỰC SỰ đổi camera
         if (currentCameraId.equals("0")) { // FRONT
             if (luminance < LOW_LIGHT_THRESHOLD && canSwitchFrontToBack) {
                 lowLightCount++;
@@ -1112,11 +1123,12 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     private void switchCameraIfNeeded(String newId) {
         if (newId.equals(currentCameraId)) return;
         long now = System.currentTimeMillis();
-        if (now - lastSwitchTs < SWITCH_COOLDOWN_MS) return; // cooldown
+        if (now - lastSwitchTs < SWITCH_COOLDOWN_MS) return;
         lastSwitchTs = now;
         startCamera(newId);
     }
 
+    // ===== Face size / Idle =====
     @Override
     public void onFaceAreaLarge(boolean isLarge) {
         runOnUiThread(() -> {
@@ -1135,13 +1147,9 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         });
     }
 
-    private void uploadImageToApi(File dummy) {
-        // Giữ để tương thích nếu code khác còn gọi, nhưng KHÔNG dùng nữa.
-        // Đường đi mới: uploadImageBytesToApi(...)
-        showToastOnMainThread("Deprecated path used");
-    }
-
+    // ===== API Upload (bytes path) =====
     private void uploadImageBytesToApi(byte[] jpegBytes, String filename) {
+        if (analyzerExecutor == null) return;
         analyzerExecutor.execute(() -> {
             try {
                 String currentTime = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
@@ -1245,10 +1253,10 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             User activeUser = new User(name, cardId, similarity);
 
             runOnUiThread(() -> {
-
                 alertTextView.setText("Facial recognition successful");
-                sp.playSoundBeep(sp.soundSuccess);
-                flashGreen2s();   // ✅ xanh 2s
+                if (sp != null) sp.playSoundBeep(sp.soundSuccess);
+                flashGreen2s();
+
                 labelName.setVisibility(View.VISIBLE);
                 labelCardId.setVisibility(View.VISIBLE);
                 labelSimilarity.setVisibility(View.VISIBLE);
@@ -1267,7 +1275,6 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                 userInfoPanel.postDelayed(() -> userInfoPanel.setVisibility(View.GONE), 1500);
                 nextAllowedTs = System.currentTimeMillis() + SUCCESS_COOLDOWN_MS;
 
-                // Bật relay ngay, tắt sau 3s (không dùng sleep)
                 turnRelayOnThenOff();
             });
         } else {
@@ -1277,7 +1284,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     }
 
     private void turnRelayOnThenOff() {
-        // Bật
+        if (analyzerExecutor == null) return;
         analyzerExecutor.execute(() -> {
             try {
                 Runtime.getRuntime().exec(new String[]{"sh", "-c",
@@ -1286,23 +1293,25 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                 e.printStackTrace();
             }
         });
-        // Tắt sau 3s (không block)
-        mainHandler.postDelayed(() -> analyzerExecutor.execute(() -> {
-            try {
-                Runtime.getRuntime().exec(new String[]{"sh", "-c",
-                        "echo 0 > /sys/class/leds/relay_ctl/brightness"});
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }), 3000);
+        mainHandler.postDelayed(() -> {
+            if (analyzerExecutor == null) return;
+            analyzerExecutor.execute(() -> {
+                try {
+                    Runtime.getRuntime().exec(new String[]{"sh", "-c",
+                            "echo 0 > /sys/class/leds/relay_ctl/brightness"});
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+        }, 3000);
     }
 
     private void handleRecognitionFail() {
         runOnUiThread(() -> {
             userInfoPanel.setVisibility(View.VISIBLE);
             alertTextView.setVisibility(View.VISIBLE);
-            sp.playSoundBeep(sp.soundFailed);
-            flashRed2s();     // ✅ đỏ 2s
+            if (sp != null) sp.playSoundBeep(sp.soundFailed);
+            flashRed2s();
 
             alertTextView.setText("Facial recognition failed");
 
@@ -1317,9 +1326,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
 
             alertTextView.postDelayed(() -> alertTextView.setText(""), 2000);
             long now = System.currentTimeMillis();
-            if (now < nextAllowedTs) {
-                // đã có cooldown từ trước thì giữ
-            } else {
+            if (now >= nextAllowedTs) {
                 nextAllowedTs = now + FAILURE_COOLDOWN_MS;
             }
         });
@@ -1329,27 +1336,22 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
     }
 
+    // ===== CameraX =====
     private void startCamera(String cameraId) {
-        // Guard: nếu đang đúng camera thì bỏ qua
-        if (cameraId.equals(currentCameraId) && cameraProvider != null) {
-            return;
-        }
+        if (cameraId.equals(currentCameraId) && cameraProvider != null) return;
         currentCameraId = cameraId;
         isTakingPhoto = false;
         faceStraightStartTime = 0;
 
         ListenableFuture<ProcessCameraProvider> cameraProviderFuture = ProcessCameraProvider.getInstance(this);
-
         cameraProviderFuture.addListener(() -> {
             try {
                 cameraProvider = cameraProviderFuture.get();
 
-                // Preview
                 Preview.Builder pBuilder = new Preview.Builder();
                 Preview preview = pBuilder.build();
                 preview.setSurfaceProvider(previewView.getSurfaceProvider());
 
-                // ImageAnalysis
                 ImageAnalysis.Builder aBuilder = new ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST);
                 ImageAnalysis imageAnalysis = aBuilder.build();
@@ -1363,21 +1365,18 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                     rotation = d.getRotation();
                 }
 
-                // ImageCapture: chụp JPEG vào RAM, ưu tiên tốc độ
                 ImageCapture.Builder icBuilder = new ImageCapture.Builder()
                         .setTargetRotation(rotation)
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .setBufferFormat(ImageFormat.JPEG);
 
                 try {
-                    // Gợi ý JPEG_QUALITY để giảm size từ nguồn
                     Camera2Interop.Extender<ImageCapture> cExt = new Camera2Interop.Extender<>(icBuilder);
-                    cExt.setCaptureRequestOption(CaptureRequest.JPEG_QUALITY, (byte) 80); // 60–85 tuỳ băng thông
+                    cExt.setCaptureRequestOption(CaptureRequest.JPEG_QUALITY, (byte) 80);
                 } catch (Exception ignore) {}
 
                 imageCapture = icBuilder.build();
 
-                // Chọn camera theo ID
                 CameraSelector cameraSelector = new CameraSelector.Builder()
                         .addCameraFilter(cameraInfos -> {
                             for (CameraInfo info : cameraInfos) {
@@ -1400,9 +1399,11 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     }
 
     private void stopCamera() {
-        if (cameraProvider != null) {
-            cameraProvider.unbindAll();
-        }
+        try {
+            if (cameraProvider != null) {
+                cameraProvider.unbindAll();
+            }
+        } catch (Exception ignored) {}
         isTakingPhoto = false;
         faceStraightStartTime = 0;
     }
@@ -1414,17 +1415,12 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
                 Log.d(TAG_FR, "Skip: isTakingPhoto=true");
                 return;
             }
-
             long now = System.currentTimeMillis();
-
-            // 1) Chưa tới giờ cho phép
             if (now < nextAllowedTs) {
                 long remain = nextAllowedTs - now;
                 Log.d(TAG_FR, "Blocked by cooldown. remain=" + remain + "ms, nextAllowedTs=" + nextAllowedTs);
                 return;
             }
-
-            // 2) Chưa thấy mặt rời khung kể từ lần thử trước
             if (requireFaceExit) {
                 Log.d(TAG_FR, "Blocked by requireFaceExit=true (must see face exit event)");
                 return;
@@ -1436,36 +1432,29 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             } else {
                 long elapsed = now - faceStraightStartTime;
                 Log.d(TAG_FR, "Face straight elapsed=" + elapsed + "ms");
-                if (elapsed >= 500) { // ngưỡng của bạn
+                if (elapsed >= 500) {
                     isTakingPhoto = true;
                     faceStraightStartTime = 0;
-
-                    // Đặt trạng thái ngay lúc BẮT ĐẦU thử
-                    requireFaceExit = true; // phải rời khung mới thử lại
-                    nextAllowedTs = now + FAILURE_COOLDOWN_MS; // ít nhất đợi 1 nhịp (nếu success sẽ tăng thêm)
-
+                    requireFaceExit = true;
+                    nextAllowedTs = now + FAILURE_COOLDOWN_MS;
                     long attemptId = ++attemptSeq;
-                    Log.d(TAG_FR, "BEGIN attempt#" + attemptId +
-                            " set requireFaceExit=true, pre-cooldown=" + FAILURE_COOLDOWN_MS + "ms");
-
+                    Log.d(TAG_FR, "BEGIN attempt#" + attemptId + " set requireFaceExit=true, pre-cooldown=" + FAILURE_COOLDOWN_MS + "ms");
                     takePhoto();
                 }
             }
         });
     }
 
-
-
     @Override
     public void onFaceNotLookingStraight() {
         runOnUiThread(() -> {
             faceStraightStartTime = 0;
-            requireFaceExit = false; // đã rời khung -> bỏ yêu cầu
+            requireFaceExit = false;
         });
     }
 
     private void takePhoto() {
-        if (imageCapture == null) {
+        if (imageCapture == null || analyzerExecutor == null) {
             setTakingPhoto(false);
             return;
         }
@@ -1475,7 +1464,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             public void onCaptureSuccess(@NonNull ImageProxy image) {
                 try {
                     byte[] jpeg = imageToJpegBytes(image);
-                    byte[] smallJpeg = downscaleJpeg(jpeg, 500, 80); // targetWidth=500px, quality=80
+                    byte[] smallJpeg = downscaleJpeg(jpeg, 500, 80);
                     uploadImageBytesToApi(smallJpeg, "IMG_" + System.currentTimeMillis() + ".jpg");
                 } catch (Exception e) {
                     e.printStackTrace();
@@ -1494,12 +1483,8 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     }
 
     private byte[] imageToJpegBytes(ImageProxy image) {
-        // Khi setBufferFormat=JPEG, plane[0] chứa trọn JPEG stream
         ImageProxy.PlaneProxy[] planes = image.getPlanes();
-        if (planes == null || planes.length == 0) {
-            // fallback (hiếm): trả về rỗng để fail an toàn
-            return new byte[0];
-        }
+        if (planes == null || planes.length == 0) return new byte[0];
         ByteBuffer buf = planes[0].getBuffer();
         byte[] out = new byte[buf.remaining()];
         buf.get(out);
@@ -1507,24 +1492,20 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
     }
 
     private byte[] downscaleJpeg(byte[] jpeg, int targetW, int quality) throws Exception {
-        // 1) đo bounds
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
         int w = bounds.outWidth;
 
-        // 2) tính inSampleSize theo bội số 2
         int inSample = 1;
         while ((w / inSample) > targetW * 1.2) inSample <<= 1;
 
-        // 3) decode subsample
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inSampleSize = inSample;
-        opts.inPreferredConfig = Bitmap.Config.RGB_565; // nhẹ RAM/CPU
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
         Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opts);
         if (bmp == null) throw new RuntimeException("Decode failed");
 
-        // 4) scale tinh chỉnh nếu còn > targetW
         int finalW = bmp.getWidth();
         int finalH = bmp.getHeight();
         if (finalW > targetW) {
@@ -1534,7 +1515,6 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
             bmp = scaled;
         }
 
-        // 5) nén lại
         ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
         bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos);
         bmp.recycle();
@@ -1545,6 +1525,7 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         runOnUiThread(() -> isTakingPhoto = taking);
     }
 
+    // ===== Permission / Network =====
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
@@ -1571,19 +1552,8 @@ public class MainActivity extends AppCompatActivity implements FaceAnalyzer.Face
         return false;
     }
 
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        if (analyzerExecutor != null) {
-            analyzerExecutor.shutdown();
-        }
-        clockHandler.removeCallbacks(clockTick);
-        if (sp != null) sp.release();
-    }
-
     private static class SurfaceRotationCompat {
         static int getDefaultRotation() {
-            // fallback nếu không truy cập được display (hiếm)
             return 0;
         }
     }
